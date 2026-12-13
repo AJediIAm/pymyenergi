@@ -1,0 +1,181 @@
+"""Check how the connection talks to the myenergi cloud.
+
+Requests are caught at the HTTP level with pytest-httpx, so nothing leaves the
+machine. The myenergi cloud has a director that tells us which server to use
+(the X_MYENERGI-asn header). Every request after that goes to that server.
+"""
+
+from unittest.mock import MagicMock
+from unittest.mock import patch
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from pymyenergi.connection import Connection
+from pymyenergi.exceptions import MyenergiException
+from pymyenergi.exceptions import TimeoutException
+from pymyenergi.exceptions import WrongCredentials
+
+pytestmark = pytest.mark.asyncio
+
+DIRECTOR = "https://director.myenergi.net/cgi-jstatus-E"
+SERVER_A = "s18.myenergi.net"
+SERVER_B = "s19.myenergi.net"
+
+
+@pytest_asyncio.fixture(name="connection")
+async def connection_fixture():
+    async with httpx.AsyncClient() as client:
+        yield Connection("10000000", "hub-password", asyncClient=client)
+
+
+def server_reply(httpx_mock, server, path="/cgi-jstatus-Z", **kwargs):
+    """Add a reply from a myenergi server. Real replies always carry the asn header."""
+    headers = {"X_MYENERGI-asn": server, **kwargs.pop("headers", {})}
+    httpx_mock.add_response(url=f"https://{server}{path}", headers=headers, **kwargs)
+
+
+def urls(httpx_mock):
+    return [str(request.url) for request in httpx_mock.get_requests()]
+
+
+async def test_requests_go_to_the_server_the_director_names(connection, httpx_mock):
+    """The first request asks the director, then the real request goes to its server."""
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
+    server_reply(httpx_mock, SERVER_A, json={"zappi": []})
+
+    assert await connection.get("/cgi-jstatus-Z") == {"zappi": []}
+    assert urls(httpx_mock) == [DIRECTOR, f"https://{SERVER_A}/cgi-jstatus-Z"]
+
+
+async def test_director_is_asked_only_once(connection, httpx_mock):
+    """Later requests reuse the server and skip the director."""
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
+    server_reply(httpx_mock, SERVER_A, json={})
+
+    await connection.get("/cgi-jstatus-Z")
+    await connection.get("/cgi-jstatus-Z")
+
+    assert urls(httpx_mock).count(DIRECTOR) == 1
+    assert len(urls(httpx_mock)) == 3
+
+
+async def test_digest_login_sends_hub_credentials(connection, httpx_mock):
+    """When the cloud asks for a login, the hub serial and password are sent as Digest."""
+    challenge = {"WWW-Authenticate": 'Digest realm="MyEnergi", nonce="abc", qop="auth"'}
+    httpx_mock.add_response(url=DIRECTOR, status_code=401, headers=challenge)
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
+    server_reply(httpx_mock, SERVER_A, json={})
+
+    await connection.get("/cgi-jstatus-Z")
+
+    login = httpx_mock.get_requests()[1].headers["Authorization"]
+    assert login.startswith("Digest ")
+    assert 'username="10000000"' in login
+
+
+async def test_wrong_credentials_at_the_director(connection, httpx_mock):
+    """A director reply without a server name means the login was refused."""
+    httpx_mock.add_response(url=DIRECTOR, status_code=401)
+
+    with pytest.raises(WrongCredentials):
+        await connection.get("/cgi-jstatus-Z")
+
+
+async def test_wrong_credentials_on_a_request(connection, httpx_mock):
+    """A 401 from the server itself also raises WrongCredentials."""
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
+    server_reply(httpx_mock, SERVER_A, status_code=401)
+
+    with pytest.raises(WrongCredentials):
+        await connection.get("/cgi-jstatus-Z")
+
+
+async def test_server_error_raises_and_asks_director_again(connection, httpx_mock):
+    """A 500 raises with its code, and the next request asks the director for a server again."""
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
+    server_reply(httpx_mock, SERVER_A, status_code=500)
+    with pytest.raises(MyenergiException) as error:
+        await connection.get("/cgi-jstatus-Z")
+    assert error.value.code == 500
+    assert error.value.message == "SERVER_ERROR"
+    assert not isinstance(error.value, WrongCredentials)
+
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_B})
+    server_reply(httpx_mock, SERVER_B, json={"ok": 1})
+    assert await connection.get("/cgi-jstatus-Z") == {"ok": 1}
+
+
+async def test_timeout_raises_and_asks_director_again(connection, httpx_mock):
+    """A read timeout raises TimeoutException, then the next request follows the director's new server."""
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
+    httpx_mock.add_exception(
+        httpx.ReadTimeout("too slow"), url=f"https://{SERVER_A}/cgi-jstatus-Z"
+    )
+    with pytest.raises(TimeoutException):
+        await connection.get("/cgi-jstatus-Z")
+
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_B})
+    server_reply(httpx_mock, SERVER_B, json={"ok": 1})
+    assert await connection.get("/cgi-jstatus-Z") == {"ok": 1}
+
+
+async def test_request_uses_the_configured_timeout(httpx_mock):
+    """The connection passes its timeout setting on to every request."""
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
+    server_reply(httpx_mock, SERVER_A, json={})
+    async with httpx.AsyncClient() as client:
+        connection = Connection("10000000", "pw", timeout=7, asyncClient=client)
+        await connection.get("/cgi-jstatus-Z")
+
+    assert {r.extensions["timeout"]["read"] for r in httpx_mock.get_requests()} == {7}
+
+
+@pytest_asyncio.fixture(name="app_connection")
+async def app_connection_fixture():
+    """A connection with the app login. The AWS Cognito login is replaced."""
+    with patch("pymyenergi.connection.Cognito") as cognito:
+        cognito.return_value = MagicMock(access_token="token123")
+        async with httpx.AsyncClient() as client:
+            yield Connection(
+                "10000000",
+                "hub-password",
+                app_email="me@example.com",
+                app_password="app-password",
+                asyncClient=client,
+            )
+
+
+async def test_app_requests_use_the_bearer_token(app_connection, httpx_mock):
+    """App (OAuth) requests go to myaccount.myenergi.com with the access token."""
+    httpx_mock.add_response(url="https://myaccount.myenergi.com/api/Location", json={})
+
+    await app_connection.get("/api/Location", oauth=True)
+
+    request = httpx_mock.get_requests()[0]
+    assert request.headers["Authorization"] == "Bearer token123"
+
+
+async def test_guest_location_adds_invitation_id(app_connection, httpx_mock):
+    """For a guest location, later app requests carry the invitation id."""
+    httpx_mock.add_response(
+        url="https://myaccount.myenergi.com/api/Location",
+        json={
+            "content": [
+                {"isGuestLocation": True, "invitationData": {"invitationId": "inv1"}}
+            ]
+        },
+    )
+    httpx_mock.add_response(
+        url="https://myaccount.myenergi.com/api/Location?invitationId=inv1", json={}
+    )
+    httpx_mock.add_response(
+        url="https://myaccount.myenergi.com/api/X?a=1&invitationId=inv1", json={}
+    )
+
+    await app_connection.discoverLocations()
+    await app_connection.get("/api/Location", oauth=True)
+    await app_connection.get("/api/X?a=1", oauth=True)
+
+    assert app_connection.invitation_id == "inv1"
