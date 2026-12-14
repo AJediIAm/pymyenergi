@@ -125,9 +125,15 @@ class Connection:
                         headers=self.headers,
                         timeout=self.timeout,
                     )
-                except Exception:
+                except Exception as err:
                     _LOGGER.error("Myenergi server request problem")
                     _LOGGER.debug(sys.exc_info()[0])
+                    # Without a known server there is nowhere to send the
+                    # request; otherwise keep using the last server.
+                    if self.base_url is None:
+                        if isinstance(err, httpx.TimeoutException):
+                            raise TimeoutException() from err
+                        raise MyenergiException("DIRECTOR_UNREACHABLE") from err
                 else:
                     self.do_query_asn = False
                     self._checkMyenergiServerURL(response.headers)
