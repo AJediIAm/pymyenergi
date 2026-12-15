@@ -121,6 +121,38 @@ async def test_timeout_raises_and_asks_director_again(connection, httpx_mock):
     assert await connection.get("/cgi-jstatus-Z") == {"ok": 1}
 
 
+async def test_unreachable_director_raises_library_error(connection, httpx_mock):
+    """When the director can't be reached and no server is known yet, a MyenergiException is raised.
+
+    It used to go on with no server and fail with a TypeError (None + str).
+    """
+    httpx_mock.add_exception(httpx.ConnectError("no route"), url=DIRECTOR)
+
+    with pytest.raises(MyenergiException) as error:
+        await connection.get("/cgi-jstatus-Z")
+    assert not isinstance(error.value, WrongCredentials)
+
+
+async def test_director_timeout_raises_timeout(connection, httpx_mock):
+    """When the director doesn't answer in time and no server is known yet, TimeoutException is raised."""
+    httpx_mock.add_exception(httpx.ReadTimeout("too slow"), url=DIRECTOR)
+
+    with pytest.raises(TimeoutException):
+        await connection.get("/cgi-jstatus-Z")
+
+
+async def test_unreachable_director_keeps_the_known_server(connection, httpx_mock):
+    """When the director fails after a server error, the request goes to the server already known."""
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
+    server_reply(httpx_mock, SERVER_A, status_code=500)
+    with pytest.raises(MyenergiException):
+        await connection.get("/cgi-jstatus-Z")
+
+    httpx_mock.add_exception(httpx.ConnectError("no route"), url=DIRECTOR)
+    server_reply(httpx_mock, SERVER_A, json={"ok": 1})
+    assert await connection.get("/cgi-jstatus-Z") == {"ok": 1}
+
+
 async def test_request_uses_the_configured_timeout(httpx_mock):
     """The connection passes its timeout setting on to every request."""
     httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
