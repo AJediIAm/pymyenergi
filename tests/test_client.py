@@ -1,4 +1,5 @@
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 
@@ -7,6 +8,8 @@ from pymyenergi.eddi import Eddi
 from pymyenergi.harvi import Harvi
 from pymyenergi.libbi import Libbi
 from pymyenergi.zappi import Zappi
+
+from .conftest import load_fixture_json
 
 # All test coroutines will be treated as marked.
 pytestmark = pytest.mark.asyncio
@@ -104,3 +107,33 @@ async def test_get_libbi_devices(client_fetch_data_fixture):
     devices = await client.get_devices("libbi")
     assert len(devices) == 1
     assert isinstance(devices[0], Libbi)
+
+
+async def test_history_totals_for_libbi_only_site():
+    """A site with a Libbi but no Zappi or Eddi gets its energy totals from the Libbi.
+
+    The client takes the totals from the first Zappi, Eddi or Libbi. It used to
+    compare the device itself with LIBBI instead of its kind, so a Libbi was
+    never picked and the totals stayed 0.
+    """
+    data = load_fixture_json("client")
+    data["devices"] = [
+        group for group in data["devices"] if not ({"eddi", "zappi"} & group.keys())
+    ]
+    history = {
+        "generated": 5.5,
+        "grid_import": 3.25,
+        "grid_export": 1.5,
+        "device_green": 2.0,
+    }
+    with patch("pymyenergi.client.MyenergiClient.fetch_data", return_value=data):
+        with patch("pymyenergi.libbi.Libbi.fetch_history_data", return_value=history):
+            client = MyenergiClient(conn)
+            await client.refresh()
+            await client.refresh_history_today()
+
+    assert [device.kind for device in client.get_devices_sync("libbi")] == ["libbi"]
+    assert client.energy_generated == 5.5
+    assert client.energy_imported == 3.25
+    assert client.energy_exported == 1.5
+    assert client.energy_green == 2.0
