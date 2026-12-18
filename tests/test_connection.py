@@ -75,12 +75,73 @@ async def test_digest_login_sends_hub_credentials(connection, httpx_mock):
     assert 'username="10000000"' in login
 
 
-async def test_wrong_credentials_at_the_director(connection, httpx_mock):
-    """A director reply without a server name means the login was refused."""
-    httpx_mock.add_response(url=DIRECTOR, status_code=401)
+async def test_wrong_credentials_are_a_401_that_names_a_server(connection, httpx_mock):
+    """A wrong key is refused with a 401 that still names the server, on director and server.
+
+    This is what the real cloud sends (recorded on 18 Dec 2026).
+    """
+    httpx_mock.add_response(
+        url=DIRECTOR, status_code=401, headers={"X_MYENERGI-asn": SERVER_A}
+    )
+    server_reply(httpx_mock, SERVER_A, status_code=401)
 
     with pytest.raises(WrongCredentials):
         await connection.get("/cgi-jstatus-Z")
+
+
+# Replies that do not come from a myenergi server (the error page of a proxy, or
+# a login challenge nobody answered) carry no server name, or the name
+# "undefined". They say nothing about the credentials, so they must not raise
+# WrongCredentials, which makes Home Assistant ask the user to log in again.
+NO_SERVER_NAME = [
+    pytest.param({}, id="no-header"),
+    pytest.param({"headers": {"X_MYENERGI-asn": "undefined"}}, id="undefined"),
+]
+NO_SERVER_NAME_STATUS = [
+    (200, "MISSING_SERVER_NAME"),
+    (401, "UNAUTHORIZED"),
+    (404, "NOT_FOUND"),
+    (429, "TOO_MANY_REQUESTS"),
+    (500, "SERVER_ERROR"),
+    (502, "UNKNOWN_ERROR_502"),
+    (503, "SERVICE_MAINTENANCE"),
+    (504, "UPSTREAM_TIMEOUT"),
+]
+
+
+@pytest.mark.parametrize("reply", NO_SERVER_NAME)
+@pytest.mark.parametrize(("status", "message"), NO_SERVER_NAME_STATUS)
+async def test_director_reply_without_server_name_is_a_server_error(
+    connection, httpx_mock, reply, status, message
+):
+    """A director reply without a server name raises a server error, whatever its status."""
+    httpx_mock.add_response(url=DIRECTOR, status_code=status, **reply)
+
+    with pytest.raises(MyenergiException) as error:
+        await connection.get("/cgi-jstatus-Z")
+
+    assert not isinstance(error.value, WrongCredentials)
+    assert error.value.message == message
+
+
+@pytest.mark.parametrize("reply", NO_SERVER_NAME)
+@pytest.mark.parametrize(("status", "message"), NO_SERVER_NAME_STATUS)
+async def test_server_reply_without_server_name_is_a_server_error(
+    connection, httpx_mock, reply, status, message
+):
+    """A server reply without a server name raises a server error, then the director is asked again."""
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_A})
+    httpx_mock.add_response(
+        url=f"https://{SERVER_A}/cgi-jstatus-Z", status_code=status, **reply
+    )
+    with pytest.raises(MyenergiException) as error:
+        await connection.get("/cgi-jstatus-Z")
+    assert not isinstance(error.value, WrongCredentials)
+    assert error.value.message == message
+
+    httpx_mock.add_response(url=DIRECTOR, headers={"X_MYENERGI-asn": SERVER_B})
+    server_reply(httpx_mock, SERVER_B, json={"ok": 1})
+    assert await connection.get("/cgi-jstatus-Z") == {"ok": 1}
 
 
 async def test_wrong_credentials_on_a_request(connection, httpx_mock):
